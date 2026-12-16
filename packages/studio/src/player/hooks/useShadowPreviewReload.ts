@@ -28,7 +28,7 @@ import {
 import type { IframeWindow, PlaybackAdapter } from "../lib/playbackTypes";
 import { setPreviewReloading } from "../previewReloading";
 import { previewFrameOpaque, previewSeekPainted } from "../lib/previewChannel";
-import { previewFirstErrorFrom } from "../lib/bridgePlayback";
+import { onFrameRefused, previewFirstErrorFrom } from "../lib/bridgePlayback";
 import { studioFileRevision } from "../../utils/studioFileVersion";
 import { previewLoadShows } from "../../utils/sealedPreviewLedger";
 import { announcePreviewPromoted } from "../sceneSwap";
@@ -210,7 +210,6 @@ export function useShadowPreviewReload({
     (gen: number, cause: string) => {
       if (gen !== shadowGenRef.current) return;
       const shadow = shadowIframeRef.current;
-      const sealed = shadow !== null && previewFrameOpaque(shadow);
       const waitingFor = !shadowPlayerReachable(shadow)
         ? "the page and its runtime to load"
         : pendingCommitRef.current?.gen === gen
@@ -220,7 +219,7 @@ export function useShadowPreviewReload({
             : "its timeline to be ready";
       const got = pageGotTo(shadow);
       const errorFrom = firstErrorFrom(shadow);
-      const retryAfterMs = sealed ? undefined : pageRetryAfterMs(shadow);
+      const retryAfterMs = pageRetryAfterMs(shadow);
       shadowGenRef.current += 1;
       const failedGen = shadowGenRef.current;
       stopPendingShadow();
@@ -397,6 +396,15 @@ export function useShadowPreviewReload({
     },
     [onShadowIframeLoad, failShadow],
   );
+  const failShadowRef = useRef(failShadow);
+  const shadowFrameGenRef = useRef(0);
+  failShadowRef.current = failShadow;
+  useMountEffect(() =>
+    onFrameRefused((iframe, refusal) => {
+      if (iframe === shadowIframeRef.current)
+        failShadowRef.current(shadowFrameGenRef.current, refusal.message);
+    }),
+  );
 
   // The Player reports whether loaders (shader transition, assets) are cleared right now.
   const onShadowReadyChange = useCallback(
@@ -444,6 +452,7 @@ export function useShadowPreviewReload({
 
   const setShadowIframeNode = useCallback((node: HTMLIFrameElement | null) => {
     shadowIframeRef.current = node;
+    shadowFrameGenRef.current = shadowGenRef.current;
     if (node) noteFrameAdded(node);
     if (node) hyperframesPlayerOf(node)?.toggleAttribute("inert", true);
     const gen = budgetGenRef.current;
