@@ -1257,6 +1257,46 @@ export const ALLOWED_DELETIONS = new Map([
     "#4056 the avatar promo card hosts its video, audio and fonts on the CDN instead of the repo",
   ],
   [
+    "docs/public/catalog/assets/33e36a8542f94c35.woff2",
+    "the catalog publish (#6008) re-hashes these content-hashed fonts; its payloads point at the new files and none at these",
+  ],
+  [
+    "docs/public/catalog/assets/57dacd2ef96ca543.woff2",
+    "the catalog publish (#6008) re-hashes these content-hashed fonts; its payloads point at the new files and none at these",
+  ],
+  [
+    "docs/public/catalog/assets/68c23b7290680c2b.woff2",
+    "the catalog publish (#6008) re-hashes these content-hashed fonts; its payloads point at the new files and none at these",
+  ],
+  [
+    "docs/public/catalog/assets/6ea12fa77b5d9e7c.woff2",
+    "the catalog publish (#6008) re-hashes these content-hashed fonts; its payloads point at the new files and none at these",
+  ],
+  [
+    "docs/public/catalog/assets/9fca1e9095ed2949.woff2",
+    "the catalog publish (#6008) re-hashes these content-hashed fonts; its payloads point at the new files and none at these",
+  ],
+  [
+    "docs/public/catalog/assets/b7ee14896537ab8f.woff2",
+    "the catalog publish (#6008) re-hashes these content-hashed fonts; its payloads point at the new files and none at these",
+  ],
+  [
+    "docs/public/catalog/assets/bf2af2f207d8289f.woff2",
+    "the catalog publish (#6008) re-hashes these content-hashed fonts; its payloads point at the new files and none at these",
+  ],
+  [
+    "docs/public/catalog/assets/d446a78da686ab7e.woff2",
+    "the catalog publish (#6008) re-hashes these content-hashed fonts; its payloads point at the new files and none at these",
+  ],
+  [
+    "docs/public/catalog/assets/e3292e3f83690316.woff2",
+    "the catalog publish (#6008) re-hashes these content-hashed fonts; its payloads point at the new files and none at these",
+  ],
+  [
+    "docs/public/catalog/assets/fa10510792f83e65.woff2",
+    "the catalog publish (#6008) re-hashes these content-hashed fonts; its payloads point at the new files and none at these",
+  ],
+  [
     "docs/public/catalog/assets/0743c9b7b918b0d9.woff2",
     "#4056 regenerated catalog font files are content-hashed, so a re-hashed file replaces the old one",
   ],
@@ -2257,6 +2297,37 @@ export function classify(nameStatus) {
   return { deleted, renamed };
 }
 
+const CATALOG_ASSETS = "docs/public/catalog/assets/";
+
+/**
+ * Agreed catalog font deletions that the branch still uses.
+ *
+ * A catalog font is named by its content hash and loaded by the block payloads
+ * that ask for that name. Its entry above says nothing uses it, which holds only
+ * once the regenerated payloads land in the same change; deleting it in any
+ * other branch would break the published blocks that still load it.
+ * Payloads load it as `/public/catalog/assets/<hash>.woff2`, so that path is what
+ * is looked for: `findUses(text)` returns the files on the branch containing it.
+ */
+export function catalogFontsInUse(paths, findUses) {
+  return paths.filter(
+    (path) =>
+      path.startsWith(CATALOG_ASSETS) && findUses(path.slice("docs/public/".length)).length > 0,
+  );
+}
+
+function docsFilesMentioning(text) {
+  try {
+    const out = execFileSync("git", ["grep", "-l", "-F", text, "HEAD", "--", "docs"], {
+      encoding: "utf8",
+    });
+    return out.split("\n").filter(Boolean);
+  } catch (error) {
+    if (error.status === 1) return []; // git grep exits 1 when nothing matches
+    throw error;
+  }
+}
+
 // a script entry point
 // fallow-ignore-next-line complexity
 function main() {
@@ -2274,8 +2345,22 @@ function main() {
   }
 
   const { deleted: allDeleted, renamed } = classify(diff);
-  const agreed = allDeleted.filter((path) => ALLOWED_DELETIONS.has(path));
-  const deleted = allDeleted.filter((path) => !ALLOWED_DELETIONS.has(path));
+  const inUse = new Set(
+    catalogFontsInUse(
+      allDeleted.filter((path) => ALLOWED_DELETIONS.has(path)),
+      docsFilesMentioning,
+    ),
+  );
+  const isAgreed = (path) => ALLOWED_DELETIONS.has(path) && !inUse.has(path);
+  const agreed = allDeleted.filter(isAgreed);
+  // A moved catalog asset is gone from the URL its payloads load, like a deleted one.
+  const movedInUse = catalogFontsInUse(
+    renamed.map(({ from }) => from),
+    docsFilesMentioning,
+  );
+  const deleted = [...allDeleted.filter((path) => !isAgreed(path)), ...movedInUse];
+  for (const path of [...inUse, ...movedInUse])
+    console.error(`${path} is gone on this branch, but docs/ still loads it`);
 
   if (agreed.length > 0) {
     console.log(`${agreed.length} deletion(s) agreed in ALLOWED_DELETIONS:`);
