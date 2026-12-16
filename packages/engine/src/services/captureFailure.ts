@@ -1,4 +1,5 @@
 import { hasFrameLocation } from "@hyperframes/core";
+import { isPageScriptBusyError } from "./pageResponsiveness.js";
 
 export type CaptureFailureKind =
   | "cancelled"
@@ -26,6 +27,7 @@ export class CaptureFailure extends Error {
   readonly sessionModes: readonly string[];
   readonly frameModes: readonly string[];
   readonly launchModes: readonly string[];
+  readonly pageBusy: boolean;
 
   constructor(input: {
     kind: CaptureFailureKind;
@@ -36,6 +38,7 @@ export class CaptureFailure extends Error {
     sessionModes?: readonly string[];
     frameModes?: readonly string[];
     launchModes?: readonly string[];
+    pageBusy?: boolean;
   }) {
     super(input.message);
     this.name = "CaptureFailure";
@@ -50,6 +53,7 @@ export class CaptureFailure extends Error {
     this.sessionModes = Object.freeze([...(input.sessionModes ?? [])]);
     this.frameModes = Object.freeze([...(input.frameModes ?? [])]);
     this.launchModes = Object.freeze([...(input.launchModes ?? [])]);
+    this.pageBusy = input.pageBusy ?? pageBusyOf(input.cause, this);
     if (input.cause instanceof Error && input.cause.stack) this.stack = input.cause.stack;
   }
 }
@@ -249,6 +253,16 @@ export function classifyCaptureFailure(
     workerDiagnostics: options.workerDiagnostics ?? prior?.workerDiagnostics,
     pageErrorLines: options.pageErrorLines ?? prior?.pageErrorLines,
   });
+}
+
+function pageBusyOf(cause: unknown, failure: Error): boolean {
+  return cause instanceof Error ? isPageBusyOnly(cause) : isPageScriptBusyError(failure);
+}
+
+export function isPageBusyOnly(error: unknown): boolean {
+  for (let at = error, depth = 0; at instanceof Error && depth < 8; at = at.cause, depth++)
+    if (at instanceof CaptureFailure) return at.pageBusy;
+  return isPageScriptBusyError(error);
 }
 
 export function isTransientBrowserError(error: unknown): boolean {

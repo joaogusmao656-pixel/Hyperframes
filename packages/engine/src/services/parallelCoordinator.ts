@@ -43,7 +43,11 @@ import {
   isFatalCaptureFailure,
   type CaptureWorkerDiagnostic,
 } from "./captureFailure.js";
-import { sessionFailure, stalledSessionFailure } from "./pageResponsiveness.js";
+import {
+  isPageScriptBusyError,
+  sessionFailure,
+  stalledSessionFailure,
+} from "./pageResponsiveness.js";
 
 export interface WorkerTask {
   workerId: number;
@@ -268,8 +272,12 @@ export function formatWorkerFailure(result: WorkerResult): string {
   return `${base}; diagnostics: ${diagnostics}`;
 }
 
+/** The workers that failed of their own cause, not stopped after another's failure. */
+const ownFailures = (errors: WorkerResult[]) =>
+  errors.filter((result) => result.failure?.kind !== "cancelled");
+
 export function formatPoolFailure(errors: WorkerResult[]): string {
-  const causes = errors.filter((result) => result.failure?.kind !== "cancelled");
+  const causes = ownFailures(errors);
   const stopped = errors.length - causes.length;
   if (causes.length === 0 || stopped === 0) return errors.map(formatWorkerFailure).join("; ");
   const peers = stopped === 1 ? "1 other worker was" : `${stopped} other workers were`;
@@ -1484,10 +1492,15 @@ export async function executeParallelCapture(
       representative && !errors.some((result) => result.failure === representative)
         ? `${representative.message}; `
         : "";
+    const causes = ownFailures(errors);
     throw new CaptureFailure({
       kind: representative?.kind ?? "io",
       message: `[Parallel] Capture failed: ${poolReason}${errorMessages}`,
       cause: representative,
+      pageBusy:
+        !poolReason &&
+        causes.length > 0 &&
+        causes.every((result) => isPageScriptBusyError(result.failure ?? new Error(result.error))),
       workerDiagnostics,
       pageErrorLines: [...new Set(results.flatMap((result) => result.pageErrorLines ?? []))],
       sessionModes: results.flatMap((result) => (result.captureMode ? [result.captureMode] : [])),
