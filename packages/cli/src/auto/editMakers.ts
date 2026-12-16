@@ -190,6 +190,8 @@ interface Scan {
   partial: WeakSet<Ast>;
   tangled: WeakSet<Ast>;
   handing: Handing[];
+  tweened: Tweened[];
+  defaulted: { vars: unknown; frames: Frame[] }[];
   writes: [Ast, () => void][];
   run: WeakSet<Ast>;
   classes: Map<string, Ast[]>;
@@ -1279,27 +1281,190 @@ function tweenSets(vars: unknown, frames = false): [string, unknown][] | null {
   return sets;
 }
 
-function tweenSet(target: unknown, key: string, value: unknown, frames: Frame[], scan: Scan): void {
-  if (!isFnNode(value)) return wroteInto(target, [key], [value], frames, scan);
+interface Tweened {
+  target: unknown;
+  frames: Frame[];
+  tree: Ast;
+}
+
+const LIST_COPIES = new Set([
+  "slice",
+  "filter",
+  "concat",
+  "flat",
+  "toSorted",
+  "toReversed",
+  "toSpliced",
+  "with",
+]);
+
+const listCopy = (value: Ast) =>
+  value.type === "CallExpression" && LIST_COPIES.has(calledName(value.callee) ?? "");
+
+type Target = [unknown, Frame[], boolean];
+type Seen = Set<unknown>;
+
+const DOM_LOOKUPS = new Set([
+  "getElementById",
+  "querySelector",
+  "querySelectorAll",
+  "getElementsByClassName",
+  "getElementsByTagName",
+  "closest",
+  "createElement",
+  "createElementNS",
+]);
+
+const listShaped = (value: unknown): boolean =>
+  isAst(value) &&
+  (value.type in CHOSEN ||
+    ["ArrayExpression", "Identifier", "CallExpression", "NewExpression"].includes(
+      String(value.type),
+    ));
+
+function opaqueCall(call: Ast, frames: Frame[], scan: Scan): boolean {
+  const callee = call.callee as Ast;
+  const name = calledName(callee) ?? "";
+  if (call.type === "NewExpression") return true;
+  return !DOM_LOOKUPS.has(name) && !fnsNamed(callee, name, frames, scan).length;
+}
+
+function unresolvedName(value: Ast, frames: Frame[], scan: Scan): boolean {
+  if (!isNamed(value)) return false;
+  const name = String(value.name);
+  return paramAt(name, frames) !== null || !writesOf(name, frames, scan).get(name)?.length;
+}
+
+function rootOf(node: unknown): unknown {
+  return isAst(node) && node.type === "MemberExpression" ? rootOf(node.object) : node;
+}
+
+function opaqueTargets(call: Ast, frames: Frame[]): Target[] {
+  const callee = call.callee as Ast;
+  const own = callee.type === "MemberExpression" ? [callee.object] : [];
+  const handed = [...own, ...(call.arguments as unknown[])].filter(
+    (one) => !globalRoot(rootOf(one), frames),
+  );
+  return handed.map((one): Target => [argValue(one), frames, true]);
+}
+
+function flattenedTargets(target: unknown, frames: Frame[], scan: Scan, seen: Seen): Target[] {
+  const value = argValue(target);
+  if (!isAst(value)) return [];
+  const called =
+    (value.type === "CallExpression" && !listCopy(value)) || value.type === "NewExpression";
+  if (called && opaqueCall(value, frames, scan)) return opaqueTargets(value, frames);
+  if (called) return returnedLists(value, frames, scan, seen);
+  const own: Target = [value, frames, unresolvedName(value, frames, scan)];
+  return [own, ...listsIn(value, frames, scan, seen)];
+}
+
+const innerTargets = (one: unknown, frames: Frame[], scan: Scan, seen: Seen) =>
+  listShaped(argValue(one)) ? flattenedTargets(one, frames, scan, seen) : [];
+
+function listsIn(value: Ast, frames: Frame[], scan: Scan, seen: Seen): Target[] {
+  const inner = (one: unknown) => innerTargets(one, frames, scan, seen);
+  const chosen = CHOSEN[value.type];
+  if (chosen) return chosen(value).flatMap(inner);
+  if (value.type === "ArrayExpression") return (value.elements as unknown[]).flatMap(inner);
+  if (listCopy(value)) return inner((value.callee as Ast).object);
+  const name = isNamed(value) ? String(value.name) : null;
+  if (name === null || seen.has(name)) return [];
+  seen.add(name);
+  return (writesOf(name, frames, scan).get(name) ?? []).flatMap((one) =>
+    one.values.flatMap((held) => innerTargets(held, one.frames, scan, seen)),
+  );
+}
+
+function returnedLists(call: Ast, frames: Frame[], scan: Scan, seen: Seen): Target[] {
+  const callee = call.callee as Ast;
+  const fns = fnsNamed(callee, calledName(callee) ?? "", frames, scan).filter(
+    (fn) => !seen.has(fn),
+  );
+  for (const fn of fns) seen.add(fn);
+  return fns.flatMap((fn) =>
+    (scan.returns.get(fn) ?? []).flatMap((one) =>
+      one.values.flatMap((held) => innerTargets(held, one.frames, scan, seen)),
+    ),
+  );
+}
+
+const tweenTargets = (tween: Tweened, scan: Scan): Target[] => [
+  [tween.target, tween.frames, false],
+  ...flattenedTargets(tween.target, tween.frames, scan, new Set()),
+];
+
+const inList = (at: readonly string[]) => at.every((one) => one === ITEM || one === ANY);
+
+function tweenPaths(at: readonly string[], key: string, opaque: boolean): string[][] {
+  if (!opaque) return [inList(at) ? [...at, key] : [key]];
+  return [[key], [ITEM, key], [ITEM, ITEM, key], [ITEM, ITEM, ITEM, key]];
+}
+
+function tweenInto(tween: Tweened, key: string, source: Source, scan: Scan, each = false): void {
+  const given = placesGiven(source, scan);
+  const held = each ? project(given, [ANY]) : given;
+  for (const [target, frames, opaque] of tweenTargets(tween, scan))
+    for (const object of placesOf(target, frames, scan))
+      for (const path of tweenPaths(object.at, key, opaque))
+        scan.aliases.write(object, path, source, held);
+}
+
+function tweenSet(tween: Tweened, key: string, value: unknown, from: Frame[], scan: Scan): void {
+  const sources = () =>
+    isFnNode(value)
+      ? (scan.returns.get(value) ?? [])
+      : [{ values: [value].filter(isAst), frames: from, plain: false }];
   scan.writes.push([
-    scan.tree,
+    tween.tree,
     () => {
-      for (const one of scan.returns.get(value) ?? []) intoObject(target, frames, [key], one, scan);
+      for (const one of sources()) tweenInto(tween, key, one, scan);
     },
   ]);
 }
 
+function varsInto(tween: Tweened, vars: unknown, from: Frame[], scan: Scan): void {
+  const sets = tweenSets(vars);
+  if (sets) for (const [key, value] of sets) tweenSet(tween, key, value, from, scan);
+  else {
+    const source = { values: [vars].filter(isAst), frames: from, plain: false };
+    scan.writes.push([tween.tree, () => tweenInto(tween, ANY, source, scan, true)]);
+  }
+}
+
+const defaultsKey = (one: Ast) => one.type === "Property" && keyName(one) === "defaults";
+
+function timelineDefaults(vars: unknown): unknown[] {
+  const props = isAst(vars) && vars.type === "ObjectExpression" ? (vars.properties as Ast[]) : null;
+  if (!props?.every((one) => one.type === "Property" && !one.computed)) return [vars];
+  return props.filter(defaultsKey).map((one) => one.value);
+}
+
+function defaultsOf(call: Call, frames: Frame[], scan: Scan): void {
+  if (call.name !== "timeline" && call.name !== "defaults") return;
+  const given = call.unknown ? call.args : call.args.slice(0, 1);
+  for (const one of given)
+    for (const vars of call.name === "timeline" ? timelineDefaults(one) : [one])
+      scan.defaulted.push({ vars, frames });
+}
+
+// Every defaults on the page is judged on every tween, not only on its own timeline's: stricter than gsap.
+function defaultsInto(scan: Scan): void {
+  for (const tween of scan.tweened)
+    for (const { vars, frames } of scan.defaulted) varsInto(tween, vars, frames, scan);
+}
+
 function tweenWrites(call: Call, frames: Frame[], scan: Scan): void {
+  if (call.callee.type !== "MemberExpression") return;
+  defaultsOf(call, frames, scan);
   const at = TWEEN_VARS.get(call.name);
-  if (!at || call.callee.type !== "MemberExpression") return;
+  if (!at) return;
+  const tween = { target: call.args[0], frames, tree: scan.tree };
+  scan.tweened.push(tween);
   const held = call.unknown
     ? call.args.slice(1)
     : settingsAt(call.name, call.args, at).map((k) => call.args[k]);
-  for (const vars of held) {
-    const sets = tweenSets(vars);
-    if (sets) for (const [key, value] of sets) tweenSet(call.args[0], key, value, frames, scan);
-    else wroteInto(call.args[0], [ANY], [vars], frames, scan, true);
-  }
+  for (const vars of held) varsInto(tween, vars, frames, scan);
 }
 
 function returned(value: unknown, frames: Frame[], scan: Scan): void {
@@ -1912,6 +2077,8 @@ export function makersOf(trees: Ast[]): Makers {
     partial: new WeakSet(),
     tangled: new WeakSet(),
     handing: [],
+    tweened: [],
+    defaulted: [],
     writes: [],
     run: new WeakSet(),
     classes: new Map(),
@@ -1927,6 +2094,7 @@ export function makersOf(trees: Ast[]): Makers {
     walk(tree, [], scan);
   }
   keysNamed(scan);
+  defaultsInto(scan);
   for (const [tree, write] of scan.writes) bounded([tree], scan, write);
   handingInto(scan);
   const named = [...trees.reduce((into, tree) => markupNames(tree, into), new Set<string>())];
